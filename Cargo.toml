@@ -652,16 +652,20 @@ ephpm-ws = { path = "crates/ephpm-ws" }
 # SQLite-family engine is `turso` only. `hrana` (the Hrana *server* wire
 # frontend, independent of the removed Hrana *client*) is kept.
 # Current pin 1b2312f3 adds two catalog-emulation correctness fixes over the
-# previous 9e87fbab (SECURITY note above still applies — do not move backwards):
-# litewire#71 prepares literal statements uncached to bound memory. The current
-# pin adds litewire#72: `Session::exec_batch` / `BackendConn::exec_batch` — a
-# connection-level batch primitive that runs a burst of already-final,
-# parameter-free write statements in source order on one connection, stopping at
-# the first error. ePHPm's per-site clustered write-forwarding (#439) sends a
-# qualifying burst as one round trip over the pinned session stream, keeping the
-# batch and a following LAST_INSERT_ID()/ROW_COUNT() on one owner-side
-# connection. This rev is litewire#72's squash-merge commit on litewire main.
-litewire = { git = "https://github.com/ephpm/litewire.git", rev = "03ab44fc8b4ddf82f222aeeaae519b85830be9a9", default-features = false, features = ["mysql", "postgres", "tds", "hrana", "turso"] }
+# previous 03ab44fc was litewire#72 (`Session::exec_batch` for clustered
+# write-forwarding #439; SECURITY note above still applies — do not move
+# backwards past #66/#67/#71). This pin is the **litewire v0.2.0** release
+# (tag v0.2.0), which adds the type-fidelity stack: declared column types are
+# preserved into an overlay and resolved overlay-first (#73), so a strongly-
+# typed ORM reflecting over the wire sees `char(36)` (not `longtext`) even on
+# Turso — this is what lets CakePHP generate UUID primary keys natively and
+# retires the `beforeSave` hotfix once the prod DBs are re-imported through the
+# fixed path. Also: faithful MySQL serving across SHOW CREATE / result packets /
+# SHOW FULL COLUMNS / information_schema / DESCRIBE (#76), Hrana decltype
+# fidelity (#74), foreign-key suspend around table rebuilds so a parent rebuild
+# no longer cascade-deletes children (#78), Postgres connect-time GUCs +
+# pg_catalog introspection (#79), and TDS sp_executesql param binding (#80).
+litewire = { git = "https://github.com/ephpm/litewire.git", rev = "40f1e42a5ce3edd313485888c20776d83e45345f", default-features = false, features = ["mysql", "postgres", "tds", "hrana", "turso"] }
 # Direct dependency on the same turso the pinned litewire uses, so the
 # snapshot-bootstrap dump code (Phase 2.1) can name turso::{Row, Value}
 # in its signatures. Pinned to the exact version litewire pins (=0.8.3)
