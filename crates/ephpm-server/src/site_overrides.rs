@@ -778,7 +778,7 @@ fn resolve_env(
         // literal is used as-is. A missing/unreadable target is skipped (the
         // app's own check fires), not fail-closed — see the doc comment above.
         let resolved = match s.strip_prefix("file:") {
-            Some(path) if path.is_empty() => return Err("[env] `file:` reference has no path"),
+            Some("") => return Err("[env] `file:` reference has no path"),
             Some(path) => match std::fs::read_to_string(path) {
                 Ok(text) => text.trim().to_owned(),
                 Err(_) => continue,

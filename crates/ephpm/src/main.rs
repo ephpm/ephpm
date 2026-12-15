@@ -1698,7 +1698,7 @@ fn run_php(
             // above relies on. A missing override or `file:` target injects
             // nothing, so the app's own check (e.g. "SECURITY_SALT is not set")
             // still fires rather than the run dying here.
-            if let Some(overrides_dir) = cfg.effective_site_overrides_dir() {
+            if let Some(overrides_dir) = cfg.server.effective_site_overrides_dir() {
                 let site_env = ephpm_server::resolve_site_env(overrides_dir, &site_key);
                 if !site_env.is_empty() {
                     #[allow(unsafe_code)]
