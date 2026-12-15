@@ -224,9 +224,14 @@ pub(crate) struct SiteOverride {
     /// site closed (503) on a bad regex or an escaping `to`.
     pub(crate) rewrites: Vec<ephpm_config::RewriteRule>,
     /// This site's declared environment (`[env]` in the override file), as
-    /// `(name, value)` pairs sorted by name. Injected into **this** vhost's
-    /// `$_SERVER` per request, thread-local — never into the process `environ`
-    /// (multi-tenant breakout audit finding **F1**, half b).
+    /// **resolved** `(name, value)` pairs sorted by name — each value is a
+    /// literal or the trimmed contents of its `file:/abs/path` indirection
+    /// ([`resolve_env`]). Injected into **this** vhost's `$_SERVER` per request,
+    /// thread-local — never into the process `environ` (multi-tenant breakout
+    /// audit finding **F1**, half b). The `ephpm php --site` CLI lane injects
+    /// the same resolved set into the process environment after the env scrub
+    /// (via [`resolve_env_for_site`]), so a cron/CLI run and an HTTP request see
+    /// the identical per-site environment.
     ///
     /// This is the tenant's slice of a container-style environment: once the
     /// process environment is scrubbed, a tenant sees only the variables its
@@ -285,7 +290,9 @@ struct RawOverride {
     /// Per-site declared environment. A TOML table of string → string that
     /// ePHPm injects into this vhost's `$_SERVER` per request (never into the
     /// process `environ`). Values must be strings; a non-string value is a TOML
-    /// type error that fails the file closed like any other understood key.
+    /// type error that fails the file closed like any other understood key. A
+    /// value may be a literal or a `file:/abs/path` indirection whose trimmed
+    /// contents become the value ([`resolve_env`]).
     #[serde(default)]
     env: Option<std::collections::BTreeMap<String, toml::Value>>,
     /// Per-site resource envelope. Only the two concurrency knobs are read today;
@@ -734,6 +741,18 @@ fn env_name_is_reserved(name: &str) -> bool {
 /// `$_SERVER` key), and must not collide with a name ePHPm injects itself (see
 /// [`env_name_is_reserved`]). Any violation is a fail-closed `&'static str`
 /// reason for [`SiteOverride::unusable`].
+///
+/// A value may be a literal **or** a `file:/abs/path` indirection whose
+/// (trimmed) file contents become the value — the same indirection
+/// [`resolve_secret`] follows for `[preview_auth] session_secret`, so an
+/// operator can keep a secret (SECURITY_SALT, API keys) out of a file a
+/// provisioning daemon derives from tenant input. Unlike `session_secret`, a
+/// `file:` whose target is **absent or unreadable** is not fail-closed: the
+/// entry is skipped so the application's own check for the variable fires (e.g.
+/// CakePHP's "SECURITY_SALT is not set") rather than taking the whole site out
+/// of service — a transiently missing secret should surface as the app's error,
+/// not a 503 / a dead cron. A `file:` with no path at all is an operator mistake
+/// in the declaration itself and stays fail-closed.
 fn resolve_env(
     map: &std::collections::BTreeMap<String, toml::Value>,
 ) -> Result<Vec<(String, String)>, &'static str> {
@@ -755,15 +774,66 @@ fn resolve_env(
         let toml::Value::String(s) = value else {
             return Err("[env] values must be strings");
         };
-        if s.contains('\0') {
+        // Resolve a `file:` indirection to the file's trimmed contents; a
+        // literal is used as-is. A missing/unreadable target is skipped (the
+        // app's own check fires), not fail-closed — see the doc comment above.
+        let resolved = match s.strip_prefix("file:") {
+            Some(path) if path.is_empty() => return Err("[env] `file:` reference has no path"),
+            Some(path) => match std::fs::read_to_string(path) {
+                Ok(text) => text.trim().to_owned(),
+                Err(_) => continue,
+            },
+            None => s.clone(),
+        };
+        if resolved.contains('\0') {
             return Err("[env] value contains a NUL byte");
         }
-        pairs.push((name.clone(), s.clone()));
+        pairs.push((name.clone(), resolved));
     }
     // BTreeMap already iterates sorted by key, so `pairs` is sorted; keep the
     // sort explicit so the invariant survives a future map-type change.
     pairs.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(pairs)
+}
+
+/// Resolve the per-site `[env]` table for `site_key` into `(name, value)`
+/// pairs, following `file:` indirections, for the `ephpm php --site` CLI lane
+/// (distributed cron, `wp`, `artisan`, `bin/cake`) to inject into the process
+/// environment **after** the finding-F1 env scrub and **before** tenant PHP
+/// boots — so a CLI/cron run sees the same per-site environment an HTTP request
+/// to that vhost does. It reuses [`resolve_env`], the one resolver the HTTP
+/// path's [`load`] feeds into [`SiteOverride::env`], so the two deliveries
+/// cannot drift (literal and `file:` alike).
+///
+/// Best-effort and never fatal, matching the "don't take a cron down on a bad
+/// file" posture of [`scan_env_references`] / [`scan_capabilities`]: an absent
+/// or unreadable override file, invalid TOML, a stem that is not a valid site
+/// key, or an `[env]` table this binary would reject on the HTTP path all
+/// contribute nothing. The CLI then injects no per-site environment and the
+/// application's own check for a required variable fires, exactly as it would
+/// for an HTTP request whose override could not be honoured.
+#[must_use]
+pub(crate) fn resolve_env_for_site(overrides_dir: &Path, site_key: &str) -> Vec<(String, String)> {
+    // A file not named for a valid site key is never consulted (same rule as
+    // `load` / `scan_capabilities`), so it cannot feed the CLI either.
+    if !crate::router::is_valid_site_key(site_key) {
+        return Vec::new();
+    }
+    let path = overrides_dir.join(format!("{site_key}.toml"));
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(raw) = toml::from_str::<RawOverride>(&text) else {
+        return Vec::new();
+    };
+    match &raw.env {
+        // A structurally-broken `[env]` (reserved name, non-string, empty name)
+        // would fail the site closed on the HTTP path; here it injects nothing
+        // rather than aborting the CLI run — the request path is the authority
+        // for whether the site may serve, and the app's own check still fires.
+        Some(map) => resolve_env(map).unwrap_or_default(),
+        None => Vec::new(),
+    }
 }
 
 /// Turn a `[preview_auth]` section into the JSON config the
@@ -2058,6 +2128,90 @@ mod tests {
         let f = fixture();
         f.write("[env]\n\"\" = \"x\"\n");
         assert_eq!(f.load().unusable, Some("[env] contains an empty variable name"));
+    }
+
+    /// An `[env]` value may be a `file:/abs/path` indirection — its trimmed file
+    /// contents become the value — alongside plain literals. This is the shape
+    /// the fleet uses to keep a secret (SECURITY_SALT, API keys) out of a file a
+    /// provisioning daemon derives from tenant input. The HTTP request path
+    /// (`load().env`) and the `ephpm php --site` CLI lane
+    /// (`resolve_env_for_site`) both run through `resolve_env`, so they resolve
+    /// the ref identically — one resolver, two deliveries.
+    #[test]
+    fn per_site_env_resolves_file_and_literal_refs() {
+        let f = fixture();
+        let salt_file = f.container.parent().unwrap().join("security_salt");
+        // Leading/trailing whitespace is trimmed, exactly like a `file:` secret.
+        std::fs::write(&salt_file, "  s3cr3t-salt-value\n").unwrap();
+        f.write(&format!(
+            "[env]\n\
+             DEBUG = \"false\"\n\
+             SECURITY_SALT = \"file:{}\"\n",
+            salt_file.display().to_string().replace('\\', "\\\\"),
+        ));
+        let expected = vec![
+            ("DEBUG".to_string(), "false".to_string()),
+            ("SECURITY_SALT".to_string(), "s3cr3t-salt-value".to_string()),
+        ];
+        // The HTTP request path sees the resolved pairs…
+        let over = f.load();
+        assert_eq!(over.unusable, None);
+        assert_eq!(over.env, expected);
+        // …and the `ephpm php --site` CLI lane resolves byte-identically.
+        assert_eq!(resolve_env_for_site(&f.overrides, "app.test"), expected);
+    }
+
+    /// A `file:` whose target is absent is NOT fail-closed: the entry is skipped
+    /// (so the app's own "X is not set" check fires) and the site stays usable,
+    /// with the remaining literals intact. Mirrors the task's requirement that a
+    /// missing ref not take the site / cron down.
+    #[test]
+    fn per_site_env_missing_file_ref_is_skipped_not_unusable() {
+        let f = fixture();
+        f.write(
+            "[env]\n\
+             DEBUG = \"false\"\n\
+             SECURITY_SALT = \"file:/definitely/nonexistent/security_salt\"\n",
+        );
+        let over = f.load();
+        assert_eq!(over.unusable, None, "a missing file: target must not fail the site closed");
+        assert_eq!(over.env, vec![("DEBUG".to_string(), "false".to_string())]);
+        // Same leniency on the CLI lane — the missing var is simply absent, so
+        // the app reports it rather than the cron dying here.
+        assert_eq!(
+            resolve_env_for_site(&f.overrides, "app.test"),
+            vec![("DEBUG".to_string(), "false".to_string())]
+        );
+    }
+
+    /// A `file:` with no path at all is an operator mistake in the declaration
+    /// itself (not a transiently-missing secret), so it fails the file closed.
+    #[test]
+    fn per_site_env_file_ref_without_path_is_unusable() {
+        let f = fixture();
+        f.write("[env]\nSECURITY_SALT = \"file:\"\n");
+        assert_eq!(f.load().unusable, Some("[env] `file:` reference has no path"));
+    }
+
+    /// The CLI entry contributes nothing for a site with no override file (the
+    /// overwhelming majority), so a bare `ephpm php --site` injects no per-site
+    /// environment and nothing it shouldn't.
+    #[test]
+    fn resolve_env_for_site_absent_override_is_empty() {
+        let f = fixture();
+        assert_eq!(resolve_env_for_site(&f.overrides, "app.test"), Vec::<(String, String)>::new());
+    }
+
+    /// The CLI entry contributes nothing when the `[env]` would fail the site
+    /// closed on the HTTP path (here, a reserved name): the request path is the
+    /// authority for whether the site serves, and the CLI must not inject a
+    /// half-honoured environment. The app's own checks then fire.
+    #[test]
+    fn resolve_env_for_site_broken_env_injects_nothing() {
+        let f = fixture();
+        f.write("[env]\nDB_PASSWORD = \"haxx\"\n");
+        assert!(f.load().unusable.is_some(), "a reserved name fails the HTTP path closed");
+        assert_eq!(resolve_env_for_site(&f.overrides, "app.test"), Vec::<(String, String)>::new());
     }
 
     /// The environment scrub (finding F1) must keep a `[preview_auth]`

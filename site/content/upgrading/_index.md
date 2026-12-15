@@ -21,6 +21,19 @@ Then read the per-version notes below for anything that needs action.
 
 ---
 
+## v0.21.1
+
+**A bug fix for the v0.20.0 environment scrub (finding F1) on the `ephpm php --site` CLI lane.** No action is needed on most deployments; read this if you deliver a per-site secret through an override file's `[env]` table.
+
+### `ephpm php --site` now injects the site's `[env]`, and `file:` refs resolve on both paths
+
+- **Affects:** multi-tenant nodes (`[server] sites_dir` set) that declare a per-site `[env]` table in an [override file](/reference/config/#per-site-override-files-site_overrides_dir). The CLI half affects sites whose code also runs under `ephpm php --site` — the distributed-cron lane (`bin/cake`, `wp`, `artisan`).
+- **What changed:** v0.20.0's scrub strips the process environment before PHP, and a vhost's own variables are delivered from its override `[env]`. The HTTP request path injected them, but the `ephpm php --site` lane scrubbed the environment and **never re-injected the site's `[env]`** — so a cron job booted with those variables unset (e.g. a CakePHP app refusing to start because `SECURITY_SALT` was missing). The CLI lane now injects the site's resolved `[env]` into the process environment **after** the scrub and **before** PHP boots, so a cron run sees exactly what an HTTP request to that vhost sees, scoped to that one site. As part of the fix, an `[env]` value may be a `file:/abs/path` indirection — its trimmed file contents become the value — resolved by **one shared resolver on both paths**. A `file:` whose target is missing injects nothing (the app's own check for the variable fires) rather than taking the site out of service.
+- **You'll see:** a per-site `[env]` secret delivered by a `file:` ref now reaches `ephpm php --site`. **Behavior change on the HTTP path too:** a `file:` value is now resolved to the file's **contents**; earlier builds injected the literal `file:…` string. An app that was silently running on a literal `file:…` value (for example a `SECURITY_SALT` that was never the real secret) now receives the real secret after upgrade.
+- **Do:** nothing, unless an app derived state from the old literal `file:…` value — then rotate it (e.g. invalidate CakePHP sessions/CSRF tokens that were signed with a literal `SECURITY_SALT`) once, on upgrade.
+
+---
+
 ## v0.20.1
 
 **A follow-on to the v0.20.0 hardening release.** The post-v0.20.0 red team found that the confidentiality boundary was strong but three *availability / SSRF* gaps remained, so v0.20.1 turns two more protections **on by default** and closes an FFI breakout. As in v0.20.0, each change says what changed, the default, who it affects, and the exact knob to loosen it. All three are scoped to multi-tenant deployments (`[server] sites_dir` set); **single-site deployments and `ephpm dev` are unaffected**, and the Linux-only fence self-disables where it cannot run. None of these **fail startup closed** on their default, so unlike v0.20.0 an upgrade will not refuse to boot — but a multi-tenant node will **behave differently** for tenants, as described below.

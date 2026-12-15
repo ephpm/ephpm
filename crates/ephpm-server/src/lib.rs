@@ -3663,6 +3663,27 @@ pub fn scan_site_env_references(overrides_dir: &std::path::Path) -> Vec<String> 
     site_overrides::scan_env_references(overrides_dir)
 }
 
+/// Resolve the per-site `[env]` table for `site_key` (following `file:`
+/// indirections) into `(name, value)` pairs, for the `ephpm php --site` CLI
+/// lane to inject into the process environment **after** the finding-F1 env
+/// scrub and **before** tenant PHP boots — so a distributed-cron / CLI run
+/// (`bin/cake`, `wp`, `artisan`) sees the same per-site variables (literal or
+/// `file:`, e.g. `SECURITY_SALT` / `SHOPIFY_*`) an HTTP request to that vhost
+/// gets. php-cli's `$_SERVER` / `getenv()` *is* the process environment, so a
+/// `set_var` of these pairs is the CLI equivalent of the router's per-request
+/// `$_SERVER` injection.
+///
+/// Reuses the one resolver the HTTP request path feeds into
+/// `SiteOverride::env`, so the CLI and request deliveries cannot drift. Scoped
+/// to the single `site_key` (per-site isolation). Best-effort and never fatal —
+/// see [`site_overrides::resolve_env_for_site`]: an absent/unreadable file,
+/// invalid TOML, or an `[env]` the HTTP path would reject contributes nothing,
+/// and the application's own check for the variable fires.
+#[must_use]
+pub fn resolve_site_env(overrides_dir: &std::path::Path, site_key: &str) -> Vec<(String, String)> {
+    site_overrides::resolve_env_for_site(overrides_dir, site_key)
+}
+
 /// Build the per-site database registry and register it with the PHP bridge,
 /// when per-site mode is active. Returns whether it is active (for the router
 /// flag). The registry itself is kept alive by the resolver `Arc` handed to
