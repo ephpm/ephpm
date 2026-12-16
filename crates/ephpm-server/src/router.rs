@@ -580,6 +580,12 @@ pub struct Router {
     /// restart, ignores the override when the preview is created", which is
     /// precisely the provisioning flow this exists for.
     site_overrides_dir: Option<PathBuf>,
+    /// Allowlist root (`[server] site_secrets_dir`, default `/etc/ephpm/secrets`)
+    /// every per-site override `file:` indirection is confined to. Carried here
+    /// so the lazy unknown-host resolution path ([`Router::site_roots`]) applies
+    /// the SAME confinement the startup scan does — tenant-influenced override
+    /// files must not read a secret outside this directory on either path.
+    site_secrets_dir: PathBuf,
     /// Whether this server can honour a per-site `auto_prepend_file`.
     ///
     /// [`crate::site_overrides::PrependSupport::NoWorkerMode`] in worker mode,
@@ -1134,8 +1140,10 @@ fn resolve_site_roots(
     overrides_dir: &Path,
     site_key: &str,
     prepend: crate::site_overrides::PrependSupport,
+    secrets_dir: &Path,
 ) -> SiteRoots {
-    let over = crate::site_overrides::load(overrides_dir, site_key, &container, prepend);
+    let over =
+        crate::site_overrides::load(overrides_dir, site_key, &container, prepend, secrets_dir);
     // Build the per-site access gate from the resolved `[preview_auth]` config.
     // `site_overrides` already validated the section (secret resolved, min
     // length, login_url present), so a build failure here is a belt-and-braces
@@ -1343,6 +1351,10 @@ impl Router {
         // when `site_overrides_dir` is unset.
         let site_overrides_dir =
             config.server.effective_site_overrides_dir().map(Path::to_path_buf);
+        // The allowlist root every per-site override `file:` target is confined
+        // to. Always set (defaults to `/etc/ephpm/secrets`); only consulted when
+        // an override declares a `file:` indirection.
+        let site_secrets_dir = config.server.effective_site_secrets_dir().to_path_buf();
         // Never a silent no-op: the knob only acts in multi-tenant mode, and
         // `ephpm-config` has no `tracing` dependency to say so itself.
         if config.server.site_overrides_dir.is_some() && config.server.sites_dir.is_none() {
@@ -1473,8 +1485,13 @@ impl Router {
             // startup; sites without one take the global defaults.
             if let Some(dir) = site_overrides_dir.as_deref() {
                 for (key, site) in &sites {
-                    let over =
-                        crate::site_overrides::load(dir, key, &site.container, prepend_support);
+                    let over = crate::site_overrides::load(
+                        dir,
+                        key,
+                        &site.container,
+                        prepend_support,
+                        config.server.effective_site_secrets_dir(),
+                    );
                     let requested =
                         over.limits.reserved_concurrency.unwrap_or(config.php.per_site_reserved);
                     let limits = controller.resolve_limits(
@@ -1528,6 +1545,7 @@ impl Router {
             websocket_files: config.server.websocket_files.clone(),
             sites_dir: config.server.sites_dir.clone(),
             site_overrides_dir,
+            site_secrets_dir,
             prepend_support,
             site_roots_cache: dashmap::DashMap::new(),
             sites_domain_suffix: config
@@ -1918,7 +1936,13 @@ impl Router {
             return hit.roots.clone();
         }
 
-        let roots = resolve_site_roots(container, overrides_dir, site_key, self.prepend_support);
+        let roots = resolve_site_roots(
+            container,
+            overrides_dir,
+            site_key,
+            self.prepend_support,
+            &self.site_secrets_dir,
+        );
 
         // Everything below logs a *transition* rather than every re-read: once
         // when a site first resolves to something, and again whenever it
@@ -8049,7 +8073,13 @@ pub fn resolve_sandbox_site(config: &Config, key: &str) -> anyhow::Result<Sandbo
             } else {
                 crate::site_overrides::PrependSupport::Yes
             };
-            resolve_site_roots(container.clone(), overrides_dir, &clean, prepend)
+            resolve_site_roots(
+                container.clone(),
+                overrides_dir,
+                &clean,
+                prepend,
+                config.server.effective_site_secrets_dir(),
+            )
         }
         None => SiteRoots::flat(container.clone()),
     };

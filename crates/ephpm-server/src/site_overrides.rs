@@ -525,6 +525,7 @@ pub(crate) fn load(
     site_key: &str,
     container: &Path,
     prepend: PrependSupport,
+    secrets_dir: &Path,
 ) -> SiteOverride {
     let path = overrides_dir.join(format!("{site_key}.toml"));
 
@@ -632,7 +633,7 @@ pub(crate) fn load(
     // turn into a working gate must fail **closed** (`unusable` → 503), never
     // fall back to serving the preview ungated.
     let (preview_gate, preview_gate_repo) = match &raw.preview_auth {
-        Some(pa) => match resolve_preview_auth(pa) {
+        Some(pa) => match resolve_preview_auth(pa, secrets_dir) {
             Ok((config, repo)) => (Some(config), repo),
             Err(reason) => return unusable(reason, &"[preview_auth]"),
         },
@@ -646,7 +647,7 @@ pub(crate) fn load(
     // operator who wrote `[env]` expects those variables injected; serving the
     // tenant without them is the silent-wrong-answer failure (#463).
     let env = match &raw.env {
-        Some(map) => match resolve_env(map) {
+        Some(map) => match resolve_env(map, secrets_dir) {
             Ok(pairs) => pairs,
             Err(reason) => return unusable(reason, &"[env]"),
         },
@@ -755,6 +756,7 @@ fn env_name_is_reserved(name: &str) -> bool {
 /// in the declaration itself and stays fail-closed.
 fn resolve_env(
     map: &std::collections::BTreeMap<String, toml::Value>,
+    secrets_dir: &Path,
 ) -> Result<Vec<(String, String)>, &'static str> {
     let mut pairs = Vec::with_capacity(map.len());
     for (name, value) in map {
@@ -779,9 +781,37 @@ fn resolve_env(
         // app's own check fires), not fail-closed — see the doc comment above.
         let resolved = match s.strip_prefix("file:") {
             Some("") => return Err("[env] `file:` reference has no path"),
-            Some(path) => match std::fs::read_to_string(path) {
-                Ok(text) => text.trim().to_owned(),
-                Err(_) => continue,
+            Some(path) => match read_secret_file(path, secrets_dir) {
+                // Empty after trim is skipped, not injected as `""`: an empty
+                // secret is never what the operator meant, and this matches
+                // `resolve_secret`'s fail-closed-on-empty posture. The app's own
+                // check for the variable then fires.
+                Ok(text) if text.is_empty() => {
+                    tracing::warn!(
+                        var = %name,
+                        path = %path,
+                        "per-site [env] `file:` target is empty after trim — variable skipped \
+                         (the app's own check for it will fire)"
+                    );
+                    continue;
+                }
+                Ok(text) => text,
+                // Any rejection (not-absolute, outside the secrets dir, not a
+                // regular file, too big, non-UTF-8) or read error (not-found,
+                // permission-denied) skips this ONE variable and is logged with
+                // the variable and the offending path — never the contents. A
+                // transiently missing/!readable secret surfaces as the app's own
+                // error, not a dead site/cron (see the doc comment above).
+                Err(err) => {
+                    tracing::warn!(
+                        var = %name,
+                        path = %path,
+                        reason = %err,
+                        "per-site [env] `file:` target refused — variable skipped (the file's \
+                         contents are never logged); the app's own check for it will fire"
+                    );
+                    continue;
+                }
             },
             None => s.clone(),
         };
@@ -813,7 +843,11 @@ fn resolve_env(
 /// application's own check for a required variable fires, exactly as it would
 /// for an HTTP request whose override could not be honoured.
 #[must_use]
-pub(crate) fn resolve_env_for_site(overrides_dir: &Path, site_key: &str) -> Vec<(String, String)> {
+pub(crate) fn resolve_env_for_site(
+    overrides_dir: &Path,
+    site_key: &str,
+    secrets_dir: &Path,
+) -> Vec<(String, String)> {
     // A file not named for a valid site key is never consulted (same rule as
     // `load` / `scan_capabilities`), so it cannot feed the CLI either.
     if !crate::router::is_valid_site_key(site_key) {
@@ -831,7 +865,7 @@ pub(crate) fn resolve_env_for_site(overrides_dir: &Path, site_key: &str) -> Vec<
         // would fail the site closed on the HTTP path; here it injects nothing
         // rather than aborting the CLI run — the request path is the authority
         // for whether the site may serve, and the app's own check still fires.
-        Some(map) => resolve_env(map).unwrap_or_default(),
+        Some(map) => resolve_env(map, secrets_dir).unwrap_or_default(),
         None => Vec::new(),
     }
 }
@@ -847,6 +881,7 @@ pub(crate) fn resolve_env_for_site(overrides_dir: &Path, site_key: &str) -> Vec<
 /// open or gating it against a bad target.
 fn resolve_preview_auth(
     pa: &RawPreviewAuth,
+    secrets_dir: &Path,
 ) -> Result<(serde_json::Value, Option<String>), &'static str> {
     let login_url = pa
         .login_url
@@ -861,7 +896,7 @@ fn resolve_preview_auth(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or("[preview_auth] requires `session_secret`")?;
-    let secret = resolve_secret(raw_secret)?;
+    let secret = resolve_secret(raw_secret, secrets_dir)?;
     if secret.len() < MIN_SESSION_SECRET {
         return Err("[preview_auth] `session_secret` resolved to fewer than 32 bytes");
     }
@@ -1106,11 +1141,114 @@ fn validate_owner_name(spec: &str) -> Result<String, &'static str> {
     Ok(format!("{owner}/{name}"))
 }
 
+/// Maximum size of a `file:` secret target. The reader takes at most this many
+/// bytes plus one and rejects anything larger, so an oversized or unbounded
+/// target (a runaway log, a device node) can never be slurped into memory.
+const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
+
+/// Why a `file:` secret target was refused. Carries only the reason — **never**
+/// the file's contents — so it is safe to log. The offending path is logged by
+/// the caller, which already holds it.
+#[derive(Debug)]
+enum SecretFileError {
+    /// The path after `file:` was not absolute.
+    NotAbsolute,
+    /// The canonical target resolved outside the configured secrets directory —
+    /// a `..` escape, a symlink pointing out, or simply a path elsewhere.
+    OutsideSecretsDir,
+    /// The target is not a regular file (a directory, or a symlink to one, or a
+    /// device).
+    NotRegularFile,
+    /// The target is larger than [`MAX_SECRET_FILE_BYTES`].
+    TooLarge,
+    /// The target's bytes are not valid UTF-8.
+    NotUtf8,
+    /// The secrets directory or the target could not be read (not-found,
+    /// permission-denied, …). Carries the io error *kind* only — safe to log.
+    Io(std::io::ErrorKind),
+}
+
+impl std::fmt::Display for SecretFileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotAbsolute => f.write_str("path is not absolute"),
+            Self::OutsideSecretsDir => {
+                f.write_str("path resolves outside the configured secrets directory")
+            }
+            Self::NotRegularFile => f.write_str("target is not a regular file"),
+            Self::TooLarge => write!(f, "target is larger than {MAX_SECRET_FILE_BYTES} bytes"),
+            Self::NotUtf8 => f.write_str("target is not valid UTF-8"),
+            Self::Io(kind) => write!(f, "{kind}"),
+        }
+    }
+}
+
+/// Read a `file:` secret target under the confinement **every** `file:`
+/// indirection is held to — both `[env]` values and `[preview_auth]
+/// session_secret` — returning the file's **trimmed** contents.
+///
+/// Override files are tenant-influenced, so a `file:` read is confined to
+/// `secrets_dir` (see [`ServerConfig::site_secrets_dir`]). Enforced in order, so
+/// an earlier/cheaper check short-circuits the rest:
+///
+/// 1. the declared path must be **absolute**;
+/// 2. its canonical form — which resolves `..` and follows symlinks — must sit
+///    **inside** the canonical `secrets_dir`; this single containment check
+///    defeats both `..` traversal and a symlink that escapes the directory;
+/// 3. the real target must be a **regular file** (a directory, a
+///    symlink-to-directory, or a device is refused);
+/// 4. the read is bounded to [`MAX_SECRET_FILE_BYTES`] + 1, so an oversized or
+///    unbounded file is refused rather than read into memory.
+///
+/// Every rejection is a [`SecretFileError`] that names a reason but never the
+/// contents, so the caller can log the variable and the path without leaking
+/// the secret. [`ServerConfig::site_secrets_dir`]: ephpm_config::ServerConfig
+fn read_secret_file(declared: &str, secrets_dir: &Path) -> Result<String, SecretFileError> {
+    let target = Path::new(declared);
+    // 1. Absolute before touching the filesystem: a relative path is ambiguous
+    //    (resolved against an unknowable cwd) and an obvious escape vector.
+    if !target.is_absolute() {
+        return Err(SecretFileError::NotAbsolute);
+    }
+    // 2. Canonicalize both sides, then require the target to live inside the
+    //    directory. `canonicalize` resolves `..` and follows every symlink, so
+    //    the target is measured by where it REALLY lands, not how it was
+    //    spelled — one check that closes both traversal and symlink escape.
+    let canonical_dir = secrets_dir.canonicalize().map_err(|e| SecretFileError::Io(e.kind()))?;
+    let canonical_target = target.canonicalize().map_err(|e| SecretFileError::Io(e.kind()))?;
+    if !canonical_target.starts_with(&canonical_dir) {
+        return Err(SecretFileError::OutsideSecretsDir);
+    }
+    // 3. `canonicalize` already followed every symlink, so this metadata is of
+    //    the real target: a symlink-to-directory presents as a directory here.
+    let meta = std::fs::metadata(&canonical_target).map_err(|e| SecretFileError::Io(e.kind()))?;
+    if !meta.is_file() {
+        return Err(SecretFileError::NotRegularFile);
+    }
+    if meta.len() > MAX_SECRET_FILE_BYTES {
+        return Err(SecretFileError::TooLarge);
+    }
+    // 4. Read at most cap+1 bytes regardless of the stat size (which can race,
+    //    or lie for a special file): more than the cap is still a rejection.
+    use std::io::Read as _;
+    let file = std::fs::File::open(&canonical_target).map_err(|e| SecretFileError::Io(e.kind()))?;
+    let mut buf = Vec::new();
+    file.take(MAX_SECRET_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| SecretFileError::Io(e.kind()))?;
+    if buf.len() as u64 > MAX_SECRET_FILE_BYTES {
+        return Err(SecretFileError::TooLarge);
+    }
+    let text = String::from_utf8(buf).map_err(|_| SecretFileError::NotUtf8)?;
+    Ok(text.trim().to_owned())
+}
+
 /// Resolve a `session_secret` value, following an `env:NAME` or
 /// `file:/abs/path` indirection. A literal is used as-is (discouraged: the
 /// override file is derived from tenant input, so a reference keeps the secret
-/// out of it). Every failure is a fail-closed `&'static str` reason.
-fn resolve_secret(raw: &str) -> Result<String, &'static str> {
+/// out of it). A `file:` target is confined to `secrets_dir` by
+/// [`read_secret_file`]. Every failure is a fail-closed `&'static str` reason.
+fn resolve_secret(raw: &str, secrets_dir: &Path) -> Result<String, &'static str> {
     if let Some(var) = raw.strip_prefix("env:") {
         if var.is_empty() {
             return Err("[preview_auth] `session_secret` is `env:` with no variable name");
@@ -1127,9 +1265,15 @@ fn resolve_secret(raw: &str) -> Result<String, &'static str> {
         if path.is_empty() {
             return Err("[preview_auth] `session_secret` is `file:` with no path");
         }
-        let text = std::fs::read_to_string(path)
-            .map_err(|_| "[preview_auth] `session_secret` file could not be read")?;
-        let value = text.trim().to_owned();
+        let value = read_secret_file(path, secrets_dir).map_err(|err| {
+            tracing::warn!(
+                path = %path,
+                reason = %err,
+                "[preview_auth] `session_secret` `file:` target refused — the preview will fail \
+                 closed (the file's contents are never logged)"
+            );
+            "[preview_auth] `session_secret` file could not be read or is out of bounds"
+        })?;
         if value.is_empty() {
             return Err("[preview_auth] `session_secret` file is empty");
         }
@@ -1367,22 +1511,26 @@ fn edit_distance(a: &str, b: &str) -> usize {
 mod tests {
     use super::*;
 
-    /// A fleet root with one site container and an override directory beside
-    /// (not inside) the sites directory.
+    /// A fleet root with one site container, an override directory beside (not
+    /// inside) the sites directory, and the confined secrets directory every
+    /// `file:` indirection is allowed to read from.
     struct Fixture {
         _dir: tempfile::TempDir,
         overrides: PathBuf,
         container: PathBuf,
+        secrets: PathBuf,
     }
 
     fn fixture() -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let overrides = dir.path().join("overrides");
         let container = dir.path().join("sites").join("app.test");
+        let secrets = dir.path().join("secrets");
         std::fs::create_dir_all(&overrides).unwrap();
         std::fs::create_dir_all(container.join("web")).unwrap();
         std::fs::create_dir_all(container.join("vendor")).unwrap();
-        Fixture { _dir: dir, overrides, container }
+        std::fs::create_dir_all(&secrets).unwrap();
+        Fixture { _dir: dir, overrides, container, secrets }
     }
 
     impl Fixture {
@@ -1398,12 +1546,26 @@ mod tests {
             path
         }
 
+        /// Write a secret file inside the confined secrets directory and return
+        /// its absolute path, TOML-escaped for use in a `file:` value.
+        fn secret(&self, name: &str, contents: &str) -> String {
+            let path = self.secrets.join(name);
+            std::fs::write(&path, contents).unwrap();
+            path.display().to_string().replace('\\', "\\\\")
+        }
+
         fn load(&self) -> SiteOverride {
-            load(&self.overrides, "app.test", &self.container, PrependSupport::Yes)
+            load(&self.overrides, "app.test", &self.container, PrependSupport::Yes, &self.secrets)
         }
 
         fn load_worker(&self) -> SiteOverride {
-            load(&self.overrides, "app.test", &self.container, PrependSupport::NoWorkerMode)
+            load(
+                &self.overrides,
+                "app.test",
+                &self.container,
+                PrependSupport::NoWorkerMode,
+                &self.secrets,
+            )
         }
     }
 
@@ -2140,14 +2302,13 @@ mod tests {
     #[test]
     fn per_site_env_resolves_file_and_literal_refs() {
         let f = fixture();
-        let salt_file = f.container.parent().unwrap().join("security_salt");
-        // Leading/trailing whitespace is trimmed, exactly like a `file:` secret.
-        std::fs::write(&salt_file, "  s3cr3t-salt-value\n").unwrap();
+        // The secret lives INSIDE the confined secrets directory. Leading and
+        // trailing whitespace is trimmed, exactly like a `file:` secret.
+        let salt_ref = f.secret("security_salt", "  s3cr3t-salt-value\n");
         f.write(&format!(
             "[env]\n\
              DEBUG = \"false\"\n\
-             SECURITY_SALT = \"file:{}\"\n",
-            salt_file.display().to_string().replace('\\', "\\\\"),
+             SECURITY_SALT = \"file:{salt_ref}\"\n"
         ));
         let expected = vec![
             ("DEBUG".to_string(), "false".to_string()),
@@ -2158,7 +2319,7 @@ mod tests {
         assert_eq!(over.unusable, None);
         assert_eq!(over.env, expected);
         // …and the `ephpm php --site` CLI lane resolves byte-identically.
-        assert_eq!(resolve_env_for_site(&f.overrides, "app.test"), expected);
+        assert_eq!(resolve_env_for_site(&f.overrides, "app.test", &f.secrets), expected);
     }
 
     /// A `file:` whose target is absent is NOT fail-closed: the entry is skipped
@@ -2179,7 +2340,7 @@ mod tests {
         // Same leniency on the CLI lane — the missing var is simply absent, so
         // the app reports it rather than the cron dying here.
         assert_eq!(
-            resolve_env_for_site(&f.overrides, "app.test"),
+            resolve_env_for_site(&f.overrides, "app.test", &f.secrets),
             vec![("DEBUG".to_string(), "false".to_string())]
         );
     }
@@ -2193,13 +2354,196 @@ mod tests {
         assert_eq!(f.load().unusable, Some("[env] `file:` reference has no path"));
     }
 
+    /// A `file:` target that is empty after trimming is **skipped**, not injected
+    /// as `""` — an empty secret is never what the operator meant, matching
+    /// `resolve_secret`'s fail-closed-on-empty posture. The site stays usable and
+    /// the remaining literals survive; the app's own check for the variable
+    /// fires. Byte-identical on both delivery paths.
+    #[test]
+    fn per_site_env_empty_file_target_is_skipped_not_injected_empty() {
+        let f = fixture();
+        let salt_ref = f.secret("security_salt", "   \n\t ");
+        f.write(&format!("[env]\nDEBUG = \"false\"\nSECURITY_SALT = \"file:{salt_ref}\"\n"));
+        let over = f.load();
+        assert_eq!(over.unusable, None, "an empty file: target must not fail the site closed");
+        assert_eq!(
+            over.env,
+            vec![("DEBUG".to_string(), "false".to_string())],
+            "SECURITY_SALT is skipped, never injected as an empty string"
+        );
+        assert_eq!(
+            resolve_env_for_site(&f.overrides, "app.test", &f.secrets),
+            vec![("DEBUG".to_string(), "false".to_string())]
+        );
+    }
+
+    /// A relative `file:` path is refused (skipped): a relative path is resolved
+    /// against an unknowable cwd and is an obvious confinement-escape vector, so
+    /// the target must be absolute. The site stays usable.
+    #[test]
+    fn per_site_env_relative_file_ref_is_skipped() {
+        let f = fixture();
+        f.write("[env]\nDEBUG = \"false\"\nSECURITY_SALT = \"file:relative/security_salt\"\n");
+        let over = f.load();
+        assert_eq!(over.unusable, None);
+        assert_eq!(over.env, vec![("DEBUG".to_string(), "false".to_string())]);
+        assert_eq!(
+            resolve_env_for_site(&f.overrides, "app.test", &f.secrets),
+            vec![("DEBUG".to_string(), "false".to_string())]
+        );
+    }
+
+    /// A `file:` target that is a **directory** (even one inside the secrets
+    /// dir) is refused: a secret must be a regular file. Skipped, site usable.
+    #[test]
+    fn per_site_env_directory_target_is_skipped() {
+        let f = fixture();
+        std::fs::create_dir_all(f.secrets.join("a_dir")).unwrap();
+        let dir_ref = f.secrets.join("a_dir").display().to_string().replace('\\', "\\\\");
+        f.write(&format!("[env]\nDEBUG = \"false\"\nSECURITY_SALT = \"file:{dir_ref}\"\n"));
+        let over = f.load();
+        assert_eq!(over.unusable, None);
+        assert_eq!(over.env, vec![("DEBUG".to_string(), "false".to_string())]);
+        assert_eq!(
+            resolve_env_for_site(&f.overrides, "app.test", &f.secrets),
+            vec![("DEBUG".to_string(), "false".to_string())]
+        );
+    }
+
+    /// A `file:` target **outside** the secrets dir is refused even though it is
+    /// absolute and a real, readable file — this is the cross-tenant disclosure
+    /// the confinement closes. Here the target sits in the overrides dir.
+    #[test]
+    fn per_site_env_target_outside_secrets_dir_is_skipped() {
+        let f = fixture();
+        let leak = f.overrides.join("leak.secret");
+        std::fs::write(&leak, "disclosed").unwrap();
+        let leak_ref = leak.display().to_string().replace('\\', "\\\\");
+        f.write(&format!("[env]\nDEBUG = \"false\"\nSECURITY_SALT = \"file:{leak_ref}\"\n"));
+        let over = f.load();
+        assert_eq!(over.unusable, None);
+        assert_eq!(over.env, vec![("DEBUG".to_string(), "false".to_string())]);
+        assert_eq!(
+            resolve_env_for_site(&f.overrides, "app.test", &f.secrets),
+            vec![("DEBUG".to_string(), "false".to_string())]
+        );
+    }
+
+    /// A `..` traversal that starts under the secrets dir but climbs out is
+    /// refused: `canonicalize` resolves the `..` before the containment check, so
+    /// the escape is measured by where it really lands, not how it is spelled.
+    #[test]
+    fn per_site_env_dotdot_escape_is_skipped() {
+        let f = fixture();
+        let leak = f.overrides.join("leak.secret");
+        std::fs::write(&leak, "disclosed").unwrap();
+        // Spelled as `<secrets>/../overrides/leak.secret` — absolute, exists, and
+        // resolves outside the secrets dir once `..` is applied.
+        let escape = f.secrets.join("..").join("overrides").join("leak.secret");
+        let escape_ref = escape.display().to_string().replace('\\', "\\\\");
+        f.write(&format!("[env]\nDEBUG = \"false\"\nSECURITY_SALT = \"file:{escape_ref}\"\n"));
+        let over = f.load();
+        assert_eq!(over.unusable, None);
+        assert_eq!(over.env, vec![("DEBUG".to_string(), "false".to_string())]);
+        assert_eq!(
+            resolve_env_for_site(&f.overrides, "app.test", &f.secrets),
+            vec![("DEBUG".to_string(), "false".to_string())]
+        );
+    }
+
+    /// A symlink **inside** the secrets dir pointing at a file **outside** it is
+    /// refused: `canonicalize` follows the link, so containment is checked
+    /// against the real target. Unix-only (symlink semantics).
+    #[test]
+    #[cfg(unix)]
+    fn per_site_env_symlink_escape_is_skipped() {
+        let f = fixture();
+        let leak = f.overrides.join("leak.secret");
+        std::fs::write(&leak, "disclosed").unwrap();
+        let link = f.secrets.join("link_out");
+        std::os::unix::fs::symlink(&leak, &link).unwrap();
+        let link_ref = link.display().to_string();
+        f.write(&format!("[env]\nDEBUG = \"false\"\nSECURITY_SALT = \"file:{link_ref}\"\n"));
+        let over = f.load();
+        assert_eq!(over.unusable, None);
+        assert_eq!(over.env, vec![("DEBUG".to_string(), "false".to_string())]);
+        assert_eq!(
+            resolve_env_for_site(&f.overrides, "app.test", &f.secrets),
+            vec![("DEBUG".to_string(), "false".to_string())]
+        );
+    }
+
+    /// A `file:` target inside the secrets dir that the process cannot read is
+    /// skipped (and would `warn!`), not fail-closed — a transient permission
+    /// glitch surfaces as the app's own "X is not set", never a dead cron.
+    /// Unix-only (mode bits).
+    #[test]
+    #[cfg(unix)]
+    fn per_site_env_permission_denied_file_is_skipped() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let f = fixture();
+        let secret = f.secrets.join("security_salt");
+        std::fs::write(&secret, "s3cr3t").unwrap();
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let secret_ref = secret.display().to_string();
+        f.write(&format!("[env]\nDEBUG = \"false\"\nSECURITY_SALT = \"file:{secret_ref}\"\n"));
+        let over = f.load();
+        assert_eq!(over.unusable, None, "a permission-denied target must not fail the site closed");
+        assert_eq!(over.env, vec![("DEBUG".to_string(), "false".to_string())]);
+        assert_eq!(
+            resolve_env_for_site(&f.overrides, "app.test", &f.secrets),
+            vec![("DEBUG".to_string(), "false".to_string())]
+        );
+    }
+
+    /// A `file:` target larger than the 64 KiB cap is refused (skipped), so an
+    /// oversized or runaway file can never be slurped in as a "secret".
+    #[test]
+    fn per_site_env_oversized_file_target_is_skipped() {
+        let f = fixture();
+        let big = "x".repeat((MAX_SECRET_FILE_BYTES as usize) + 1);
+        let salt_ref = f.secret("security_salt", &big);
+        f.write(&format!("[env]\nDEBUG = \"false\"\nSECURITY_SALT = \"file:{salt_ref}\"\n"));
+        let over = f.load();
+        assert_eq!(over.unusable, None);
+        assert_eq!(over.env, vec![("DEBUG".to_string(), "false".to_string())]);
+        assert_eq!(
+            resolve_env_for_site(&f.overrides, "app.test", &f.secrets),
+            vec![("DEBUG".to_string(), "false".to_string())]
+        );
+    }
+
+    /// An `[env]` name that collides with an **allowlisted inherited** variable
+    /// (one the finding-F1 scrub keeps, e.g. `TZ`) is accepted — it is not a name
+    /// ePHPm injects itself — and both delivery paths resolve it to the `[env]`
+    /// value. The HTTP path appends it to `$_SERVER` after the request vars, and
+    /// the CLI lane `set_var`s it *after* the scrub, so in both the `[env]` value
+    /// wins over whatever was inherited. Asserted byte-identical on both paths.
+    #[test]
+    fn per_site_env_allowlisted_name_resolves_env_wins_on_both_paths() {
+        let f = fixture();
+        f.write("[env]\nTZ = \"America/Phoenix\"\n");
+        let expected = vec![("TZ".to_string(), "America/Phoenix".to_string())];
+        let over = f.load();
+        assert_eq!(over.unusable, None, "an allowlisted (non-reserved) name is accepted");
+        assert_eq!(over.env, expected, "the HTTP path carries the [env] value");
+        assert_eq!(
+            resolve_env_for_site(&f.overrides, "app.test", &f.secrets),
+            expected,
+            "the CLI lane carries the same [env] value — [env] wins over the inherited copy"
+        );
+    }
+
     /// The CLI entry contributes nothing for a site with no override file (the
     /// overwhelming majority), so a bare `ephpm php --site` injects no per-site
     /// environment and nothing it shouldn't.
     #[test]
     fn resolve_env_for_site_absent_override_is_empty() {
         let f = fixture();
-        assert_eq!(resolve_env_for_site(&f.overrides, "app.test"), Vec::<(String, String)>::new());
+        assert_eq!(
+            resolve_env_for_site(&f.overrides, "app.test", &f.secrets),
+            Vec::<(String, String)>::new()
+        );
     }
 
     /// The CLI entry contributes nothing when the `[env]` would fail the site
@@ -2211,7 +2555,10 @@ mod tests {
         let f = fixture();
         f.write("[env]\nDB_PASSWORD = \"haxx\"\n");
         assert!(f.load().unusable.is_some(), "a reserved name fails the HTTP path closed");
-        assert_eq!(resolve_env_for_site(&f.overrides, "app.test"), Vec::<(String, String)>::new());
+        assert_eq!(
+            resolve_env_for_site(&f.overrides, "app.test", &f.secrets),
+            Vec::<(String, String)>::new()
+        );
     }
 
     /// The environment scrub (finding F1) must keep a `[preview_auth]`
@@ -2330,17 +2677,37 @@ mod tests {
     #[test]
     fn preview_auth_reads_a_file_secret() {
         let f = fixture();
-        let secret_file = f.container.parent().unwrap().join("gate.secret");
-        std::fs::write(&secret_file, "  0123456789abcdef0123456789abcdef\n  ").unwrap();
+        // The secret lives inside the confined secrets directory.
+        let secret_ref = f.secret("gate.secret", "  0123456789abcdef0123456789abcdef\n  ");
         f.write(&format!(
             "[preview_auth]\n\
-             session_secret = \"file:{}\"\n\
-             login_url = \"/auth/github/login\"\n",
-            secret_file.display().to_string().replace('\\', "\\\\"),
+             session_secret = \"file:{secret_ref}\"\n\
+             login_url = \"/auth/github/login\"\n"
         ));
         let over = f.load();
         assert_eq!(over.unusable, None);
         assert_eq!(over.preview_gate.expect("gate")["secret"], "0123456789abcdef0123456789abcdef");
+    }
+
+    /// A `[preview_auth] session_secret` `file:` target **outside** the confined
+    /// secrets dir fails the preview **closed** — the same confinement `[env]`
+    /// gets, but fail-closed here (the gate is a narrowing instruction, so a
+    /// broken one never serves the preview ungated). The target is absolute and
+    /// readable; only its location disqualifies it.
+    #[test]
+    fn preview_auth_file_secret_outside_secrets_dir_fails_closed() {
+        let f = fixture();
+        let leak = f.overrides.join("gate.secret");
+        std::fs::write(&leak, "0123456789abcdef0123456789abcdef").unwrap();
+        let leak_ref = leak.display().to_string().replace('\\', "\\\\");
+        f.write(&format!(
+            "[preview_auth]\n\
+             session_secret = \"file:{leak_ref}\"\n\
+             login_url = \"/auth/github/login\"\n",
+        ));
+        let over = f.load();
+        assert!(over.unusable.is_some(), "an out-of-bounds session_secret file must fail closed");
+        assert!(over.preview_gate.is_none(), "no gate config on a refused secret");
     }
 
     /// Every broken `[preview_auth]` fails **closed** — the site refuses to

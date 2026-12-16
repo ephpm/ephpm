@@ -3679,9 +3679,18 @@ pub fn scan_site_env_references(overrides_dir: &std::path::Path) -> Vec<String> 
 /// see [`site_overrides::resolve_env_for_site`]: an absent/unreadable file,
 /// invalid TOML, or an `[env]` the HTTP path would reject contributes nothing,
 /// and the application's own check for the variable fires.
+///
+/// `secrets_dir` is the allowlist root (`[server] site_secrets_dir`) every
+/// `file:` target is confined to — the same confinement the HTTP request path
+/// applies — so the CLI lane cannot read a secret the request path would
+/// refuse.
 #[must_use]
-pub fn resolve_site_env(overrides_dir: &std::path::Path, site_key: &str) -> Vec<(String, String)> {
-    site_overrides::resolve_env_for_site(overrides_dir, site_key)
+pub fn resolve_site_env(
+    overrides_dir: &std::path::Path,
+    site_key: &str,
+    secrets_dir: &std::path::Path,
+) -> Vec<(String, String)> {
+    site_overrides::resolve_env_for_site(overrides_dir, site_key, secrets_dir)
 }
 
 /// Build the per-site database registry and register it with the PHP bridge,
