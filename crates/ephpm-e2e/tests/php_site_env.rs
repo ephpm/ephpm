@@ -42,7 +42,7 @@ foreach ($keys as $k) { if (isset($_SERVER[$k])) { $present[$k] = $_SERVER[$k]; 
 // into $_SERVER thread-local, and `ephpm php --site` injects the same resolved
 // set into the process environment after the env scrub. Reported so a test can
 // assert both deliveries are byte-identical — literal AND `file:`-resolved.
-$env_keys = ['SECURITY_SALT','APP_GREETING','DEBUG'];
+$env_keys = ['SECURITY_SALT','APP_GREETING','DEBUG','TZ'];
 $env = [];
 foreach ($env_keys as $k) { if (isset($_SERVER[$k])) { $env[$k] = $_SERVER[$k]; } }
 // `(object)` so an empty map encodes as `{}`, not `[]`.
@@ -278,19 +278,27 @@ async fn live_php_site_injects_per_site_env_like_a_request() {
     let mut fixture = seed(&binary);
 
     // SECURITY_SALT via a `file:` secret (trimmed on read), the rest literal —
-    // the exact shape the fleet's wholesale/admin overrides use.
-    let secret_file = fixture.overrides_dir().join("security_salt");
+    // the exact shape the fleet's wholesale/admin overrides use. The secret must
+    // live inside the CONFINED secrets directory (`[server] site_secrets_dir`),
+    // not the overrides dir: an unconfined `file:` read of a tenant-influenced
+    // override would be a cross-tenant disclosure, so a target outside the
+    // secrets dir is refused. TZ is an allowlisted inherited variable the scrub
+    // keeps; declaring it in `[env]` proves an `[env]` name that collides with
+    // an allowlisted inherited one still resolves `[env]`-wins on BOTH paths.
+    let secret_file = fixture.secrets_dir().join("security_salt");
     std::fs::write(&secret_file, "  s3cr3t-salt-value\n").expect("write secret file");
     fixture.write_site_override(&format!(
         "[env]\n\
          APP_GREETING = \"hello-from-env\"\n\
          DEBUG = \"false\"\n\
+         TZ = \"America/Phoenix\"\n\
          SECURITY_SALT = \"file:{}\"\n",
         secret_file.display().to_string().replace('\\', "\\\\"),
     ));
     let expected: std::collections::BTreeMap<String, String> = [
         ("APP_GREETING", "hello-from-env"),
         ("DEBUG", "false"),
+        ("TZ", "America/Phoenix"),
         ("SECURITY_SALT", "s3cr3t-salt-value"),
     ]
     .iter()
