@@ -714,6 +714,28 @@ pub struct ServerConfig {
     #[serde(default)]
     pub site_overrides_dir: Option<PathBuf>,
 
+    /// Directory a per-site override's `file:` indirection may read a secret
+    /// from — the allowlist root for both `[env]` values spelled
+    /// `file:<path>` (e.g. `SECURITY_SALT = "file:/etc/ephpm/secrets/security_salt"`)
+    /// and `[preview_auth] session_secret = "file:<path>"`.
+    ///
+    /// Override files are **tenant-influenced** (a provisioning daemon derives
+    /// them from tenant input), so an unconstrained `file:` read would let one
+    /// tenant's override disclose any file the server can read — a cross-tenant
+    /// disclosure primitive. Every `file:` target is therefore confined to this
+    /// directory: the path must be **absolute**, its canonical form (after `..`
+    /// and symlinks are resolved) must sit **inside** this directory, it must be
+    /// a **regular file**, and it is read with a 64 KiB cap. A target that fails
+    /// any of these is skipped (for `[env]`) or fails the preview closed (for
+    /// `session_secret`), with a warning that never logs the file's contents.
+    ///
+    /// Must be a path no tenant can write. Consulted only in multi-tenant mode
+    /// (where per-site overrides apply at all).
+    ///
+    /// Default: `/etc/ephpm/secrets`. Env: `EPHPM_SERVER__SITE_SECRETS_DIR`.
+    #[serde(default = "default_site_secrets_dir")]
+    pub site_secrets_dir: PathBuf,
+
     /// Unprivileged user to drop to after binding privileged ports and
     /// opening root-owned files (Unix only).
     ///
@@ -2409,6 +2431,17 @@ impl ServerConfig {
     pub fn effective_site_overrides_dir(&self) -> Option<&Path> {
         self.sites_dir.as_ref()?;
         self.site_overrides_dir.as_deref()
+    }
+
+    /// The directory a per-site override's `file:` indirection may read a secret
+    /// from ([`site_secrets_dir`](Self::site_secrets_dir)).
+    ///
+    /// Always set (defaults to `/etc/ephpm/secrets`): the override resolver
+    /// confines every `[env]` / `session_secret` `file:` target to inside it,
+    /// so it is the one allowlist root for tenant-influenced secret reads.
+    #[must_use]
+    pub fn effective_site_secrets_dir(&self) -> &Path {
+        &self.site_secrets_dir
     }
 
     /// Resolved value of `security.open_basedir`.
@@ -7807,6 +7840,7 @@ impl Default for ServerConfig {
             document_root: default_document_root(),
             sites_dir: None,
             site_overrides_dir: None,
+            site_secrets_dir: default_site_secrets_dir(),
             run_as_user: None,
             run_as_group: None,
             require_privilege_drop: None,
@@ -9774,6 +9808,10 @@ fn default_listen() -> String {
 
 fn default_document_root() -> PathBuf {
     PathBuf::from(".")
+}
+
+fn default_site_secrets_dir() -> PathBuf {
+    PathBuf::from("/etc/ephpm/secrets")
 }
 
 fn default_index_files() -> Vec<String> {

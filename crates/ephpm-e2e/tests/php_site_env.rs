@@ -16,6 +16,11 @@
 //!    The same script over HTTP must see byte-identical `DB_*` (one map, two
 //!    deliveries).
 //!
+//! A third test covers the per-site `[env]` injection (finding F1, half b): a
+//! vhost's operator-declared `[env]` (a literal and a `file:` secret) must reach
+//! an `ephpm php --site` cron run byte-identically to an HTTP request, injected
+//! *after* the CLI env scrub so the scrub does not strip it.
+//!
 //! Needs `EPHPM_BINARY` (a real build); without it every test **skips** so the
 //! crate still compile-checks on a box with no binary. `cargo xtask e2e` sets
 //! `EPHPM_BINARY` for this suite (listed in `SELF_MANAGED_SUITES`).
@@ -33,8 +38,15 @@ header('Content-Type: application/json');
 $keys = ['DB_CONNECTION','DB_HOST','DB_PORT','DB_DATABASE','DB_NAME','DB_USER','DB_USERNAME','DB_PASSWORD','DATABASE_URL'];
 $present = [];
 foreach ($keys as $k) { if (isset($_SERVER[$k])) { $present[$k] = $_SERVER[$k]; } }
+// Per-site operator-declared `[env]` (finding F1, half b): a request injects it
+// into $_SERVER thread-local, and `ephpm php --site` injects the same resolved
+// set into the process environment after the env scrub. Reported so a test can
+// assert both deliveries are byte-identical — literal AND `file:`-resolved.
+$env_keys = ['SECURITY_SALT','APP_GREETING','DEBUG','TZ'];
+$env = [];
+foreach ($env_keys as $k) { if (isset($_SERVER[$k])) { $env[$k] = $_SERVER[$k]; } }
 // `(object)` so an empty map encodes as `{}`, not `[]`.
-$out = ['sapi' => PHP_SAPI, 'present' => array_keys($present), 'vars' => (object)$present];
+$out = ['sapi' => PHP_SAPI, 'present' => array_keys($present), 'vars' => (object)$present, 'env' => (object)$env];
 
 // The bridge path works in both modes (offline direct-open, or the wire).
 try {
@@ -85,6 +97,10 @@ struct Probe {
     present: Vec<String>,
     #[serde(default)]
     vars: std::collections::BTreeMap<String, String>,
+    /// The per-site `[env]` keys $_SERVER carries (SECURITY_SALT / APP_GREETING
+    /// / DEBUG), resolved — a literal or a `file:` secret's trimmed contents.
+    #[serde(default)]
+    env: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     bridge: Option<String>,
     #[serde(default)]
@@ -238,4 +254,88 @@ async fn live_php_site_exports_db_vars_and_mysqli_connects() {
     );
     assert_eq!(cli.bridge.as_deref(), Some("Bram Testworth"), "bridge: {:?}", cli.bridge_error);
     assert!(stderr.contains("exported the per-site database credentials"), "stderr:\n{stderr}");
+}
+
+/// Per-site `[env]` reaches an `ephpm php --site` cron run identically to an
+/// HTTP request: the same resolved values (a plain literal AND a `file:`
+/// secret), and — crucially — the finding-F1 env scrub does **not** strip them,
+/// because the CLI lane injects them *after* the scrub.
+///
+/// This is the regression an AMI smoke test caught: `ephpm php --site wholesale
+/// bin/cake catalog refresh` booted with `SECURITY_SALT` unset because the CLI
+/// lane scrubbed the environment (`removed=23 kept=17`) but never re-injected
+/// the site's `[env]`, so CakePHP's bootstrap refused to start. The HTTP path
+/// injected it all along; this proves the CLI now matches, resolving a `file:`
+/// secret the same way.
+#[tokio::test]
+async fn live_php_site_injects_per_site_env_like_a_request() {
+    let Some(binary) = ephpm_binary_env() else {
+        eprintln!(
+            "EPHPM_BINARY not set — skipping live_php_site_injects_per_site_env_like_a_request"
+        );
+        return;
+    };
+    let mut fixture = seed(&binary);
+
+    // SECURITY_SALT via a `file:` secret (trimmed on read), the rest literal —
+    // the exact shape the fleet's wholesale/admin overrides use. The secret must
+    // live inside the CONFINED secrets directory (`[server] site_secrets_dir`),
+    // not the overrides dir: an unconfined `file:` read of a tenant-influenced
+    // override would be a cross-tenant disclosure, so a target outside the
+    // secrets dir is refused. TZ is an allowlisted inherited variable the scrub
+    // keeps; declaring it in `[env]` proves an `[env]` name that collides with
+    // an allowlisted inherited one still resolves `[env]`-wins on BOTH paths.
+    let secret_file = fixture.secrets_dir().join("security_salt");
+    std::fs::write(&secret_file, "  s3cr3t-salt-value\n").expect("write secret file");
+    fixture.write_site_override(&format!(
+        "[env]\n\
+         APP_GREETING = \"hello-from-env\"\n\
+         DEBUG = \"false\"\n\
+         TZ = \"America/Phoenix\"\n\
+         SECURITY_SALT = \"file:{}\"\n",
+        secret_file.display().to_string().replace('\\', "\\\\"),
+    ));
+    let expected: std::collections::BTreeMap<String, String> = [
+        ("APP_GREETING", "hello-from-env"),
+        ("DEBUG", "false"),
+        ("TZ", "America/Phoenix"),
+        ("SECURITY_SALT", "s3cr3t-salt-value"),
+    ]
+    .iter()
+    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+    .collect();
+
+    fixture.serve().await.expect("serve");
+
+    // What a request sees: the resolved per-site `[env]` in $_SERVER.
+    let client = reqwest::Client::new();
+    let body = client
+        .get(format!("{}/index.php", fixture.base_url()))
+        .header("Host", fixture.site())
+        .send()
+        .await
+        .expect("GET /index.php")
+        .bytes()
+        .await
+        .expect("body");
+    let http = parse_probe("http", &body, b"");
+    assert_eq!(http.env, expected, "the request path must resolve [env] (literal + file:)");
+
+    // What the cron invocation sees: the same resolved env, injected AFTER the
+    // CLI env scrub (which would otherwise have stripped every one of them).
+    let script = script_path(&fixture);
+    let out = fixture.php(&[script.as_str()]).expect("ephpm php --site (live)");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "php --site exited {:?}\nstderr:\n{stderr}", out.status);
+    let cli = parse_probe("cli", &out.stdout, &out.stderr);
+    assert_eq!(cli.sapi, "cli");
+    assert_eq!(
+        cli.env, expected,
+        "php --site must inject [env] after the scrub, not strip it\nstderr:\n{stderr}"
+    );
+    assert_eq!(cli.env, http.env, "CLI and request [env] must be byte-identical (one resolver)");
+    assert!(
+        stderr.contains("injected the per-site [env]"),
+        "the CLI must log the per-site [env] injection:\n{stderr}"
+    );
 }

@@ -236,6 +236,15 @@ pub struct DbImportFixture {
     config_path: PathBuf,
     site: String,
     lease: Option<PortLease>,
+    /// The operator-owned per-site overrides directory (a sibling of
+    /// `sites_dir`). Empty unless a suite calls
+    /// [`write_site_override`](Self::write_site_override).
+    overrides_dir: PathBuf,
+    /// The confined secrets directory (`[server] site_secrets_dir`) every
+    /// per-site override `file:` indirection is allowed to read from. A suite
+    /// that exercises a `file:`-referenced secret must drop it in HERE (not in
+    /// `overrides_dir`), or the resolver confines it out.
+    secrets_dir: PathBuf,
     /// Added to the environment of every subprocess this fixture spawns (the
     /// server and each CLI invocation) — e.g. `AWS_*` credentials for
     /// `[db.sqlite.backup]`, which are read from the environment only.
@@ -290,12 +299,27 @@ impl DbImportFixture {
         fs::write(vhost.join("index.php"), vhost_index_php).context("write vhost index.php")?;
         let db_dir = tmp.path().join("db");
         fs::create_dir_all(&db_dir).context("create db dir")?;
+        // Operator-owned per-site overrides, a SIBLING of sites_dir (never
+        // inside it — `Config::validate` refuses that). Empty by default, so
+        // the mechanism is inert for every suite that writes no override file;
+        // `write_site_override` drops one in for the suites that exercise it
+        // (e.g. per-site `[env]` injection on the `php --site` CLI lane).
+        let overrides_dir = tmp.path().join("site-overrides");
+        fs::create_dir_all(&overrides_dir).context("create site-overrides dir")?;
+        // The confined secrets directory every override `file:` target must
+        // resolve inside. A sibling of sites_dir (never inside it), like the
+        // overrides dir. Empty by default; a suite exercising a `file:` secret
+        // drops it in here.
+        let secrets_dir = tmp.path().join("site-secrets");
+        fs::create_dir_all(&secrets_dir).context("create site-secrets dir")?;
 
         let config = format!("{DB_IMPORT_TEMPLATE}\n{extra_toml}\n")
             .replace("{HTTP_PORT}", &http_port.to_string())
             .replace("{MYSQL_PORT}", &mysql_port.to_string())
             .replace("{KV_PORT}", &kv_port.to_string())
             .replace("{SITES_DIR}", &escape_toml(&sites_dir))
+            .replace("{OVERRIDES_DIR}", &escape_toml(&overrides_dir))
+            .replace("{SECRETS_DIR}", &escape_toml(&secrets_dir))
             .replace("{DB_DIR}", &escape_toml(&db_dir))
             .replace("{SCRATCH_DIR}", &escape_toml(tmp.path()))
             .replace("{SITE}", site)
@@ -312,9 +336,42 @@ impl DbImportFixture {
             config_path,
             site: site.to_string(),
             lease: Some(lease),
+            overrides_dir,
+            secrets_dir,
             env: env.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect(),
             _tempdir: tmp,
         })
+    }
+
+    /// Write an operator-owned override file for this fixture's site
+    /// (`<site-overrides>/<site>.toml`), the trusted file ePHPm reads for a
+    /// vhost's `document_root` / `[env]` / `[[rewrite]]` / `[preview_auth]`. Use
+    /// it to exercise per-site `[env]` injection: the same resolved environment
+    /// must reach both an HTTP request and an `ephpm php --site` CLI run.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the file cannot be written (a broken fixture, not a test
+    /// condition).
+    pub fn write_site_override(&self, toml: &str) {
+        fs::write(self.overrides_dir.join(format!("{}.toml", self.site)), toml)
+            .expect("write site override");
+    }
+
+    /// The per-site overrides directory (a sibling of `sites_dir`), for a suite
+    /// that needs to drop in a `file:`-referenced secret beside the override.
+    #[must_use]
+    pub fn overrides_dir(&self) -> &Path {
+        &self.overrides_dir
+    }
+
+    /// The confined secrets directory (`[server] site_secrets_dir`), where a
+    /// suite drops a `file:`-referenced secret an override points at. A target
+    /// outside this directory is confined out by the resolver, so a `file:`
+    /// secret MUST live here.
+    #[must_use]
+    pub fn secrets_dir(&self) -> &Path {
+        &self.secrets_dir
     }
 
     /// The site's database file: `<scratch>/db/<site>.db`. Exists only once
@@ -1619,9 +1676,10 @@ listen = "127.0.0.1:{PROXY_PORT}"
 
 /// Config for [`DbImportFixture`] — a per-site (`sites_dir` + `[db.sqlite]
 /// dir`) node, the mode `ephpm db import --site` requires. Placeholders:
-/// `{HTTP_PORT}`, `{MYSQL_PORT}`, `{KV_PORT}`, `{SITES_DIR}`, `{DB_DIR}`,
-/// `{SITE}` (the one vhost key), `{METRICS_TOKEN}`, and `{SCRATCH_DIR}` for a
-/// caller's `extra_toml` ([`DbImportFixture::prepare_with`]). `[kv] secret` is fixed so
+/// `{HTTP_PORT}`, `{MYSQL_PORT}`, `{KV_PORT}`, `{SITES_DIR}`, `{OVERRIDES_DIR}`,
+/// `{SECRETS_DIR}`, `{DB_DIR}`, `{SITE}` (the one vhost key), `{METRICS_TOKEN}`,
+/// and `{SCRATCH_DIR}` for a caller's `extra_toml`
+/// ([`DbImportFixture::prepare_with`]). `[kv] secret` is fixed so
 /// the per-site MySQL and RESP passwords are stable (unused by the offline
 /// import, which direct-opens, but required for a valid per-site config). The
 /// RESP listener is enabled on `{KV_PORT}` for the `db shell` live `/kv`
@@ -1631,6 +1689,8 @@ const DB_IMPORT_TEMPLATE: &str = r#"# Auto-generated by ephpm-e2e DbImportFixtur
 listen = "127.0.0.1:{HTTP_PORT}"
 document_root = "{SITES_DIR}"
 sites_dir = "{SITES_DIR}"
+site_overrides_dir = "{OVERRIDES_DIR}"
+site_secrets_dir = "{SECRETS_DIR}"
 index_files = ["index.php", "index.html"]
 
 [server.request]

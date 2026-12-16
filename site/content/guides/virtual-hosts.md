@@ -233,10 +233,14 @@ document_root = "public"
 APP_ENV   = "production"
 APP_DEBUG = "false"
 FEATURE_X = "1"
+# A value may instead be `file:<absolute-path>`, resolved to the file's trimmed
+# contents — keep a secret out of this (tenant-influenced) file:
+SECURITY_SALT = "file:/etc/ephpm/secrets/security_salt"
 ```
 
 - **Injected per request, into that vhost's `$_SERVER` only** — thread-local, exactly like the `DB_*` credentials ePHPm already injects. It is **never** written into the process `environ`, so one tenant's declared env is invisible to another tenant's PHP (and to `getenv()` process-wide). Read it as `$_SERVER['APP_ENV']`; the same `$_SERVER`-first pattern the `DB_*` variables use (see [Multi-tenant `pdo_mysql`](/guides/multi-tenant-pdo-mysql/)).
 - **Values must be strings.** A non-string value, an empty name, or a name ePHPm injects itself takes the one site out of service (503) — a key ePHPm understood and could not honour, the same fail-closed rule `document_root` follows. The rejected names are `DB_*`, `WS_*`, `EPHPM_*`, `HTTP_*`, `PHP_AUTH_*`, `DATABASE_URL`, and the request's core CGI variables (`REMOTE_ADDR`, `HTTPS`, `SCRIPT_FILENAME`, `DOCUMENT_ROOT`, `HTTP_HOST`, …). An `[env]` entry is merged into `$_SERVER` after those, and `php_register_variable` is last-wins, so allowing one would let a vhost spoof the client address, scheme or script path — ePHPm's own value must win.
+- **A value may be a literal or a `file:` reference.** A value spelled `file:<absolute-path>` is resolved to that file's **trimmed** contents, so the secret itself never sits in this (tenant-influenced) override file — the recommended shape for `SECURITY_SALT`, API keys and the like. The target is **confined** to `[server] site_secrets_dir` (default `/etc/ephpm/secrets`): the path must be **absolute**, its canonical form (after `..` and symlinks are resolved) must be **inside** the secrets directory, it must be a **regular file** of at most **64 KiB**, and it must be readable by the `run_as_user` uid. A target that fails any of these — out of bounds, missing, unreadable, a directory, too large, non-UTF-8, or empty after trimming — is **skipped** with a `WARN` naming the variable and the path (never the contents), and the app's own "X is not set" check fires rather than the site or a cron being taken down. A bare `file:` with no path is an operator mistake and fails the site closed. This confinement is why a `file:` target outside the secrets directory is a disclosure the resolver refuses, not a convenience.
 - **Operator-owned, not tenant-owned.** Like the rest of this file it lives outside `sites_dir`; a tenant cannot write it. It is still the right place for a secret an app reads from `$_SERVER` — unlike the (scrubbed) process environment, it never leaks to another tenant.
 
 ### Other per-site configuration

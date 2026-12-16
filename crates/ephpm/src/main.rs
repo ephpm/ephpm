@@ -1677,6 +1677,52 @@ fn run_php(
             // and this removes it again before tenant code runs.
             let scrub = env_scrub::scrub_cli_environment(&cfg.php.env_allowlist, &db_env_names);
             scrub.log();
+            // Inject THIS site's operator-declared `[env]` (finding F1, half b)
+            // into the process environment — AFTER the scrub (which would
+            // otherwise wipe anything outside the allowlist) and BEFORE tenant
+            // PHP boots. php-cli's `$_SERVER` / `getenv()` IS the process
+            // environment, so `set_var` is the CLI equivalent of the router's
+            // per-request `$_SERVER` injection: it makes `ephpm php --site`
+            // (distributed cron, `wp`, `artisan`, `bin/cake`) see the same
+            // per-site variables (literal or `file:`, e.g. SECURITY_SALT /
+            // SHOPIFY_*) an HTTP request to this vhost gets. Reuses the HTTP
+            // path's resolver (`ephpm_server::resolve_site_env` →
+            // `site_overrides::resolve_env`), so the two deliveries cannot
+            // drift, and stays per-site (only this `site_key`'s `[env]`).
+            //
+            // Placed before the `--confine` sandbox below, which Landlocks away
+            // `/etc/ephpm` (where the override file and its `file:` secret
+            // targets live), and while the process is still single-threaded
+            // (the tokio runtime below is the first thread this subcommand
+            // spawns) — the same `set_var` safety contract `export_db_env`
+            // above relies on. A missing override or `file:` target injects
+            // nothing, so the app's own check (e.g. "SECURITY_SALT is not set")
+            // still fires rather than the run dying here.
+            if let Some(overrides_dir) = cfg.server.effective_site_overrides_dir() {
+                let site_env = ephpm_server::resolve_site_env(
+                    overrides_dir,
+                    &site_key,
+                    cfg.server.effective_site_secrets_dir(),
+                );
+                if !site_env.is_empty() {
+                    #[allow(unsafe_code)]
+                    // SAFETY: single-threaded here — identical contract to
+                    // `site_db::export_db_env` above: the config is loaded and
+                    // the strategy planned (both thread-free), and the tokio
+                    // runtime / PHP are not started yet, so no other thread can
+                    // read or write the environment concurrently.
+                    unsafe {
+                        for (name, value) in &site_env {
+                            std::env::set_var(name, value);
+                        }
+                    }
+                    tracing::info!(
+                        vars = %site_env.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(","),
+                        "ephpm php --site: injected the per-site [env] into $_SERVER (as a request \
+                         to this vhost would get them)"
+                    );
+                }
+            }
             // F5 (hardening): bound this tenant's PHP memory. Tenant mode makes
             // the embedded engine enforce the `memory_limit` ceiling and the
             // `memory_hard_limit_percent` SYSTEM-lock that plain `ephpm php`
