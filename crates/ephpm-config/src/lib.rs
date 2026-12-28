@@ -6558,6 +6558,76 @@ impl WorkerConfig {
     }
 }
 
+/// Discover the `*.toml` fragments of a `conf.d` directory sitting next to the
+/// main config file (`<config-dir>/conf.d`), returned sorted by file name.
+///
+/// Returns an empty vector — never an error — when the config path has no
+/// parent, or when the `conf.d` directory does not exist: an absent `conf.d`
+/// is a no-op, not a misconfiguration. A `conf.d` that *is* present but cannot
+/// be read (permissions, not-a-directory) is a real problem the operator must
+/// see, so it surfaces as a [`ConfigError::Load`] rather than being silently
+/// skipped.
+///
+/// Only regular `*.toml` files are included; subdirectories and dotfiles
+/// (names starting with `.`) are skipped. Ordering is lexical by file name, so
+/// operators can sequence fragments with `10-`, `20-` prefixes the way nginx
+/// and apache `conf.d` directories work.
+fn conf_d_fragments(path: &Path) -> Result<Vec<PathBuf>, ConfigError> {
+    let Some(parent) = path.parent() else {
+        return Ok(Vec::new());
+    };
+    let conf_d = parent.join("conf.d");
+    let entries = match std::fs::read_dir(&conf_d) {
+        Ok(entries) => entries,
+        // Absent directory is the common case and must be a clean no-op.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(ConfigError::Load(Box::new(figment::Error::from(format!(
+                "failed to read config includes directory {}: {e}",
+                conf_d.display()
+            )))));
+        }
+    };
+
+    let mut fragments = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            ConfigError::Load(Box::new(figment::Error::from(format!(
+                "failed to read config includes directory {}: {e}",
+                conf_d.display()
+            ))))
+        })?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        // Skip dotfiles (editor backups, `.`/`..`-style hidden files) and
+        // anything that is not a `*.toml` fragment.
+        let is_toml = Path::new(name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"));
+        if name.starts_with('.') || !is_toml {
+            continue;
+        }
+        // Skip anything that is not a regular file (notably subdirectories).
+        match entry.file_type() {
+            Ok(ft) if ft.is_dir() => continue,
+            Ok(_) => {}
+            // A fragment whose type cannot be stat'd is suspicious enough to
+            // report rather than quietly drop.
+            Err(e) => {
+                return Err(ConfigError::Load(Box::new(figment::Error::from(format!(
+                    "failed to inspect config include {}: {e}",
+                    entry.path().display()
+                )))));
+            }
+        }
+        fragments.push(entry.path());
+    }
+    // Lexical order by the full path is lexical order by file name here, since
+    // every fragment shares the same `conf.d` parent.
+    fragments.sort();
+    Ok(fragments)
+}
+
 impl Config {
     /// Load configuration from a TOML file with environment variable overrides.
     ///
@@ -6567,8 +6637,12 @@ impl Config {
     ///    for `[server] listen`). A single-underscore name such as
     ///    `EPHPM_SERVER_LISTEN` maps to no key and is ignored — startup warns
     ///    about it, see [`unmapped_env_vars`].
-    /// 2. TOML config file
-    /// 3. Built-in defaults
+    /// 2. `conf.d/*.toml` fragments sitting next to the config file, applied in
+    ///    lexical file-name order (so `20-*.toml` overrides `10-*.toml`), each
+    ///    overriding the base file. See [`conf_d_fragments`]. An absent `conf.d`
+    ///    directory is a no-op.
+    /// 3. TOML config file
+    /// 4. Built-in defaults
     ///
     /// A variable that uses a single underscore at a section boundary
     /// (`EPHPM_SERVER_LISTEN`, `EPHPM_PHP_MODE`) does not reach any section:
@@ -6586,8 +6660,17 @@ impl Config {
         #[cfg(test)]
         let _env_guard = test_env::read_guard();
 
-        let mut config: Self = Figment::new()
-            .merge(Toml::file(path))
+        let mut figment = Figment::new().merge(Toml::file(path));
+        // Fold a `conf.d` directory sitting next to the main config file into the
+        // chain between the base file and the environment, nginx/apache style: a
+        // large config can be split into `conf.d/10-foo.toml`, `20-bar.toml`
+        // fragments that each `.merge` (override, last-wins) over the base. The
+        // fragments are applied in lexical file-name order, so numeric prefixes
+        // give operators explicit ordering. Env stays highest and unchanged.
+        for fragment in conf_d_fragments(path)? {
+            figment = figment.merge(Toml::file(fragment));
+        }
+        let mut config: Self = figment
             .merge(Env::prefixed("EPHPM_").split("__"))
             .extract()
             .map_err(Box::new)?;
@@ -11607,6 +11690,105 @@ listen = "0.0.0.0:8080"
         let _env = EnvVars::set("EPHPM_PHP__MEMORY_LIMIT", "256M");
         let config = Config::default_config().unwrap();
         assert_eq!(config.php.memory_limit.as_deref(), Some("256M"));
+    }
+
+    // ── `conf.d` config includes ────────────────────────────────────────
+    //
+    // A `conf.d` directory next to the main config file is folded into the
+    // figment chain between the base file and the environment: base
+    // `config.toml` → `conf.d/*.toml` (sorted, last-wins) → `EPHPM_*` env.
+
+    /// Write `config.toml` plus an optional set of `conf.d/<name>` fragments in
+    /// a fresh tempdir, returning the dir (keep it alive) and the config path.
+    fn write_conf_d_layout(
+        base: &str,
+        fragments: &[(&str, &str)],
+    ) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        std::fs::write(&file, base).unwrap();
+        if !fragments.is_empty() {
+            let conf_d = dir.path().join("conf.d");
+            std::fs::create_dir(&conf_d).unwrap();
+            for (name, body) in fragments {
+                std::fs::write(conf_d.join(name), body).unwrap();
+            }
+        }
+        (dir, file)
+    }
+
+    /// A single fragment overrides a scalar from the base file; fields the
+    /// fragment does not touch are preserved.
+    #[test]
+    fn conf_d_fragment_overrides_base_scalar() {
+        let (_dir, file) = write_conf_d_layout(
+            "[server]\nlisten = \"0.0.0.0:8080\"\ndocument_root = \"/srv/base\"\n",
+            &[("10-listen.toml", "[server]\nlisten = \"127.0.0.1:9000\"\n")],
+        );
+        let config = Config::load(&file).unwrap();
+        // Fragment wins over the base value.
+        assert_eq!(config.server.listen, "127.0.0.1:9000");
+        // A base field the fragment never mentions survives untouched.
+        assert_eq!(config.server.document_root, PathBuf::from("/srv/base"));
+    }
+
+    /// Fragments apply in lexical file-name order, so `20-*.toml` overrides
+    /// `10-*.toml` regardless of the order `read_dir` happened to yield them.
+    #[test]
+    fn conf_d_fragments_apply_in_sorted_order() {
+        let (_dir, file) = write_conf_d_layout(
+            "[server]\nlisten = \"0.0.0.0:8080\"\n",
+            &[
+                ("20-late.toml", "[server]\nlisten = \"127.0.0.1:2222\"\n"),
+                ("10-early.toml", "[server]\nlisten = \"127.0.0.1:1111\"\n"),
+            ],
+        );
+        let config = Config::load(&file).unwrap();
+        assert_eq!(
+            config.server.listen, "127.0.0.1:2222",
+            "the lexically last fragment (20-) must win over 10-"
+        );
+    }
+
+    /// No `conf.d` directory loads exactly as a plain base file would — no
+    /// error, base values intact.
+    #[test]
+    fn conf_d_absent_is_a_no_op() {
+        let (_dir, file) =
+            write_conf_d_layout("[server]\nlisten = \"0.0.0.0:8080\"\n", &[]);
+        assert!(!file.parent().unwrap().join("conf.d").exists());
+        let config = Config::load(&file).unwrap();
+        assert_eq!(config.server.listen, "0.0.0.0:8080");
+    }
+
+    /// Env still wins over a value a fragment set — env precedence is unchanged.
+    #[test]
+    fn conf_d_fragment_is_overridden_by_env() {
+        let (_dir, file) = write_conf_d_layout(
+            "[server]\nlisten = \"0.0.0.0:8080\"\n",
+            &[("10-listen.toml", "[server]\nlisten = \"127.0.0.1:9000\"\n")],
+        );
+        let _env = EnvVars::set("EPHPM_SERVER__LISTEN", "127.0.0.1:7777");
+        let config = Config::load(&file).unwrap();
+        assert_eq!(
+            config.server.listen, "127.0.0.1:7777",
+            "EPHPM_* env must still override a fragment value"
+        );
+    }
+
+    /// Non-`.toml` files and dotfiles in `conf.d` are ignored, so an editor
+    /// backup or a stray note cannot silently change the config.
+    #[test]
+    fn conf_d_ignores_non_toml_and_dotfiles() {
+        let (_dir, file) = write_conf_d_layout(
+            "[server]\nlisten = \"0.0.0.0:8080\"\n",
+            &[
+                ("notes.txt", "[server]\nlisten = \"127.0.0.1:1\"\n"),
+                (".10-listen.toml", "[server]\nlisten = \"127.0.0.1:2\"\n"),
+            ],
+        );
+        let config = Config::load(&file).unwrap();
+        assert_eq!(config.server.listen, "0.0.0.0:8080");
     }
 
     // ── [db.sqlite] strict-key parsing ──────────────────────────────────
