@@ -6601,9 +6601,8 @@ fn conf_d_fragments(path: &Path) -> Result<Vec<PathBuf>, ConfigError> {
         let Some(name) = name.to_str() else { continue };
         // Skip dotfiles (editor backups, `.`/`..`-style hidden files) and
         // anything that is not a `*.toml` fragment.
-        let is_toml = Path::new(name)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"));
+        let is_toml =
+            Path::new(name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("toml"));
         if name.starts_with('.') || !is_toml {
             continue;
         }
@@ -6651,7 +6650,9 @@ impl Config {
     ///
     /// # Errors
     ///
-    /// Returns `ConfigError::Load` if the TOML file cannot be read or parsed.
+    /// Returns `ConfigError::Load` if the TOML file cannot be parsed, or if any
+    /// `conf.d` fragment cannot be read or parsed (unlike the base file, a
+    /// discovered fragment is never optional).
     pub fn load(path: &PathBuf) -> Result<Self, ConfigError> {
         // Reading the `EPHPM_*` environment is a read of process-global state.
         // Under `cfg(test)` that read is serialised against the tests that
@@ -6667,13 +6668,17 @@ impl Config {
         // fragments that each `.merge` (override, last-wins) over the base. The
         // fragments are applied in lexical file-name order, so numeric prefixes
         // give operators explicit ordering. Env stays highest and unchanged.
+        //
+        // `file_exact`, not `file`: the base file above is optional (lenient
+        // `Toml::file` yields nothing for a path that is not a readable file),
+        // but every fragment here was just enumerated from the directory, so one
+        // that cannot be read or parsed is a real problem and must surface as a
+        // `ConfigError`, never silently contribute nothing.
         for fragment in conf_d_fragments(path)? {
-            figment = figment.merge(Toml::file(fragment));
+            figment = figment.merge(Toml::file_exact(fragment));
         }
-        let mut config: Self = figment
-            .merge(Env::prefixed("EPHPM_").split("__"))
-            .extract()
-            .map_err(Box::new)?;
+        let mut config: Self =
+            figment.merge(Env::prefixed("EPHPM_").split("__")).extract().map_err(Box::new)?;
         config.source_path = Some(path.clone());
         Ok(config)
     }
@@ -11700,10 +11705,7 @@ listen = "0.0.0.0:8080"
 
     /// Write `config.toml` plus an optional set of `conf.d/<name>` fragments in
     /// a fresh tempdir, returning the dir (keep it alive) and the config path.
-    fn write_conf_d_layout(
-        base: &str,
-        fragments: &[(&str, &str)],
-    ) -> (tempfile::TempDir, PathBuf) {
+    fn write_conf_d_layout(base: &str, fragments: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("config.toml");
         std::fs::write(&file, base).unwrap();
@@ -11754,8 +11756,7 @@ listen = "0.0.0.0:8080"
     /// error, base values intact.
     #[test]
     fn conf_d_absent_is_a_no_op() {
-        let (_dir, file) =
-            write_conf_d_layout("[server]\nlisten = \"0.0.0.0:8080\"\n", &[]);
+        let (_dir, file) = write_conf_d_layout("[server]\nlisten = \"0.0.0.0:8080\"\n", &[]);
         assert!(!file.parent().unwrap().join("conf.d").exists());
         let config = Config::load(&file).unwrap();
         assert_eq!(config.server.listen, "0.0.0.0:8080");
@@ -11789,6 +11790,64 @@ listen = "0.0.0.0:8080"
         );
         let config = Config::load(&file).unwrap();
         assert_eq!(config.server.listen, "0.0.0.0:8080");
+    }
+
+    /// A fragment that re-specifies an array-valued key REPLACES the array —
+    /// figment `.merge` semantics, not `.admerge` append. The base elements
+    /// are gone; only the fragment's remain.
+    #[test]
+    fn conf_d_fragment_replaces_array_rather_than_appending() {
+        let (_dir, file) = write_conf_d_layout(
+            "[cluster]\njoin = [\"base-a:7946\", \"base-b:7946\"]\n",
+            &[("10-join.toml", "[cluster]\njoin = [\"frag:7946\"]\n")],
+        );
+        let config = Config::load(&file).unwrap();
+        assert_eq!(
+            config.cluster.join,
+            vec!["frag:7946".to_string()],
+            "a fragment array must replace the base array wholesale, not append to it"
+        );
+    }
+
+    /// A fragment that exists but does not parse is a `ConfigError::Load`,
+    /// never silently skipped — a typo in `conf.d/20-php.toml` must not boot
+    /// the server with `10-*` applied and `20-*` quietly missing.
+    #[test]
+    fn conf_d_malformed_fragment_is_a_load_error() {
+        let (_dir, file) = write_conf_d_layout(
+            "[server]\nlisten = \"0.0.0.0:8080\"\n",
+            &[("10-broken.toml", "[server\nlisten = \"127.0.0.1:9000\"\n")],
+        );
+        let err = Config::load(&file).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::Load(_)),
+            "malformed fragment must surface as ConfigError::Load, got: {err}"
+        );
+    }
+
+    /// A fragment that was enumerated but cannot be read (here: a dangling
+    /// symlink, which `read_dir` yields and `file_type()` reports as a
+    /// non-directory) is a `ConfigError::Load`. This is what `Toml::file_exact`
+    /// buys over the lenient `Toml::file`, which checks `is_file()` first and
+    /// would have contributed nothing for the same path.
+    #[cfg(unix)]
+    #[test]
+    fn conf_d_unreadable_fragment_is_a_load_error() {
+        let (dir, file) = write_conf_d_layout(
+            "[server]\nlisten = \"0.0.0.0:8080\"\n",
+            &[("10-ok.toml", "[server]\nlisten = \"127.0.0.1:9000\"\n")],
+        );
+        let conf_d = dir.path().join("conf.d");
+        std::os::unix::fs::symlink(
+            dir.path().join("does-not-exist.toml"),
+            conf_d.join("20-dangling.toml"),
+        )
+        .unwrap();
+        let err = Config::load(&file).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::Load(_)),
+            "unreadable fragment must surface as ConfigError::Load, got: {err}"
+        );
     }
 
     // ── [db.sqlite] strict-key parsing ──────────────────────────────────
