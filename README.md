@@ -150,6 +150,20 @@ path = "/var/lib/ephpm/app.db"
 
 Any TOML key can be overridden with an `EPHPM_` prefixed environment variable — e.g. `EPHPM_SERVER__LISTEN=0.0.0.0:9090`, `EPHPM_PHP__MEMORY_LIMIT=256M`. Nesting uses `__`. Arrays use JSON syntax: `EPHPM_CLUSTER__JOIN='["a:7946","b:7946"]'`. See [Environment Variables](https://ephpm.dev/reference/environment-variables/) for the full mapping rules.
 
+### `conf.d` includes
+
+A large config can be split into fragments, nginx/apache style. Create a `conf.d` directory next to `ephpm.toml` and drop any number of `*.toml` files into it; they are merged over the base file at startup, sorted **lexically** by file name. Use zero-padded numeric prefixes (`10-`, `20-`, ...) for explicit ordering — without padding, `100-` sorts before `20-`:
+
+```
+/etc/ephpm/
+├── ephpm.toml          # base
+└── conf.d/
+    ├── 10-server.toml  # merged after the base
+    └── 20-php.toml     # merged after 10-, so it wins on any shared key
+```
+
+Precedence, lowest to highest: built-in defaults → `ephpm.toml` → `conf.d/*.toml` (sorted) → `EPHPM_*` environment variables. Each fragment overrides keys set by the base or an earlier fragment (last wins); an array value is replaced wholesale, not appended to. An absent `conf.d` directory is a no-op, but a fragment that exists and cannot be read or parsed is a startup error. Subdirectories and dotfiles are ignored. This applies to the global config; individual sites keep their own `sites_dir` model.
+
 ## Database: Three Options, Zero Code Changes
 
 ePHPm gives you three database strategies. PHP apps keep their existing `pdo_mysql` configuration in all cases — no code changes needed.
